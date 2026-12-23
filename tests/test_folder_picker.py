@@ -225,6 +225,73 @@ class FolderPickerTests(unittest.TestCase):
         (app / "examples.html").write_bytes(b"original examples")
         return location
 
+    def test_root_help_install_and_rollback_both_layouts(self):
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"RU readme")
+        (payload / "examples.html").write_bytes(b"RU examples")
+        for layout in ("app", "lib/app"):
+            with self.subTest(layout=layout):
+                game = (self.windows_game(self.root / "Windows с пробелами")
+                        if layout == "app" else self.game(self.root / "Linux с пробелами"))
+                app = game / layout
+                # Actual Steam layout has the help at the root; ensure an
+                # older copy beside the CFG is not incorrectly preferred.
+                for name in ("README.html", "examples.html"):
+                    (game / name).write_bytes(("EN root " + name).encode())
+                    (app / name).write_bytes(("EN legacy " + name).encode())
+                before = snapshot(self.root)
+                self.run_installer("n\n", game)
+                self.assertEqual(snapshot(self.root), before)
+                self.run_installer("y\n", game)
+                for name, translated in (("README.html", b"RU readme"),
+                                         ("examples.html", b"RU examples")):
+                    self.assertEqual((game / name).read_bytes(), translated)
+                    self.assertEqual((game / (name + ".orig")).read_bytes(),
+                                     ("EN root " + name).encode())
+                    self.assertEqual((app / name).read_bytes(), ("EN legacy " + name).encode())
+                    self.assertFalse((app / (name + ".orig")).exists())
+                installed = snapshot(self.root)
+                self.run_installer("n\n", game)
+                self.assertEqual(snapshot(self.root), installed)
+                self.run_installer("y\n", game)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_mixed_help_locations_restore_from_actual_backup(self):
+        game = self.windows_game(self.root / "mixed help")
+        app = game / "app"
+        (game / "README.html").write_bytes(b"EN root readme")
+        # examples.html only exists beside CFG (as on older layouts).
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"RU readme")
+        (payload / "examples.html").write_bytes(b"RU examples")
+        self.run_installer("y\n", game)
+        self.assertEqual((game / "README.html").read_bytes(), b"RU readme")
+        self.assertEqual((app / "examples.html").read_bytes(), b"RU examples")
+        (game / "README.html").unlink()
+        # A new root copy must not redirect restoration of the app backup.
+        (game / "examples.html").write_bytes(b"unrelated newly created root")
+        self.run_installer("y\n", game)
+        self.assertEqual((game / "README.html").read_bytes(), b"EN root readme")
+        self.assertEqual((app / "examples.html").read_bytes(), b"original examples")
+        self.assertEqual((game / "examples.html").read_bytes(), b"unrelated newly created root")
+        self.assertFalse((game / "README.html.orig").exists())
+        self.assertFalse((app / "examples.html.orig").exists())
+
+    def test_conflicting_help_backups_fail_without_writes(self):
+        game = self.windows_game(self.root / "conflicting backups")
+        app = game / "app"
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"RU")
+        (game / "README.html").write_bytes(b"root")
+        (game / "README.html.orig").write_bytes(b"root original")
+        (app / "README.html.orig").write_bytes(b"app original")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=1)
+        self.assertEqual(snapshot(self.root), before)
+
     def test_windows_layout_discovery_selection_and_cancel(self):
         game = self.windows_game(self.install / "Windows игра")
         self.game(self.home / "Linux копия")

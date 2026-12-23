@@ -296,16 +296,33 @@ static int patch_in_classpath(const char *app)
     return active;
 }
 
-/* Russian help is only replaced when the original exists and can be saved.
- * Do not overwrite pre-existing backups or report success after a failed I/O. */
-static int help_paths(const char *app, int index, char *target, char *backup)
+/* Steam puts the HTML help at the game root (both layouts). Older
+ * copies can keep it next to the CFG. Resolve each page separately and
+ * prefer the root. During rollback, the existing .orig identifies the
+ * actual location that was patched, even if the target has disappeared. */
+static int help_paths(const char *game, const char *app, int index,
+                      char *target, char *backup)
 {
     const char *names[] = { HELP_NAMES };
-    return join(target, PATH_CAP, app, names[index]) &&
-           append_suffix(backup, PATH_CAP, target, BACKUP_EXT);
+    char root_target[PATH_CAP], root_backup[PATH_CAP];
+    char app_target[PATH_CAP], app_backup[PATH_CAP];
+    int root_saved, app_saved, use_root;
+    if (!join(root_target, PATH_CAP, game, names[index]) ||
+        !append_suffix(root_backup, PATH_CAP, root_target, BACKUP_EXT) ||
+        !join(app_target, PATH_CAP, app, names[index]) ||
+        !append_suffix(app_backup, PATH_CAP, app_target, BACKUP_EXT))
+        return 0;
+    root_saved = file_exists(root_backup) || is_directory(root_backup);
+    app_saved = file_exists(app_backup) || is_directory(app_backup);
+    if (root_saved && app_saved) return 0; /* ambiguous: never guess */
+    use_root = root_saved || (!app_saved &&
+               (file_exists(root_target) || is_directory(root_target)));
+    strcpy(target, use_root ? root_target : app_target);
+    strcpy(backup, use_root ? root_backup : app_backup);
+    return 1;
 }
 
-static int install_translation(const char *app, const char *patch_src,
+static int install_translation(const char *game, const char *app, const char *patch_src,
                                const char *help_src[2])
 {
     char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
@@ -313,7 +330,7 @@ static int install_translation(const char *app, const char *patch_src,
     if (!join(patch, sizeof patch, app, PATCH_NAME) ||
         file_exists(patch) || is_directory(patch)) return 0;
     for (i = 0; i < 2; i++) {
-        if (!help_paths(app, i, target[i], backup[i])) return 0;
+        if (!help_paths(game, app, i, target[i], backup[i])) return 0;
         if (help_src[i] && file_exists(help_src[i]) &&
             (is_directory(target[i]) || file_exists(backup[i]) || is_directory(backup[i])))
             return 0;
@@ -336,13 +353,14 @@ failed:
     return 0;
 }
 
-static int rollback_translation(const char *app)
+static int rollback_translation(const char *game, const char *app)
 {
     char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
     int i;
     if (!join(patch, sizeof patch, app, PATCH_NAME)) return 0;
     for (i = 0; i < 2; i++)
-        if (!help_paths(app, i, target[i], backup[i]) || is_directory(backup[i]))
+        if (!help_paths(game, app, i, target[i], backup[i]) || is_directory(backup[i]) ||
+            (file_exists(backup[i]) && is_directory(target[i])))
             return 0;
     for (i = 0; i < 2; i++)
         if (file_exists(backup[i]) && !copy_file(backup[i], target[i]))
@@ -1173,7 +1191,7 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-            if (!rollback_translation(app)) {
+            if (!rollback_translation(game, app)) {
                 fail("Не удалось полностью отменить перевод. Резервные копии сохранены, если восстановление не удалось.");
                 return 1;
             }
@@ -1223,7 +1241,7 @@ int main(int argc, char **argv)
         help_src[0] = fallback_help[0];
     if (!help_src[1] && join(fallback_help[1], PATH_CAP, base, PAYLOAD_H2))
         help_src[1] = fallback_help[1];
-    if (!install_translation(app, src, help_src)) {
+    if (!install_translation(game, app, src, help_src)) {
         fail("Не удалось установить перевод. Проверьте права записи и резервные копии.");
         return 1;
     }
