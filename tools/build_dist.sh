@@ -31,7 +31,7 @@ mkdir -p "$DIST"
 WINFLAGS="-mwindows -O2 -static"
 
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-    x86_64-w64-mingw32-gcc $WINFLAGS -o "$DIST/setup.exe" src/setup.c -ladvapi32 -lshell32
+    x86_64-w64-mingw32-gcc $WINFLAGS -o "$DIST/setup.exe" src/setup.c -ladvapi32 -lshell32 -lole32
 else
     echo "нет mingw — берём уже собранный setup.exe из корня" >&2
     [[ -f setup.exe ]] || { echo "нет setup.exe: соберите вручную" >&2; exit 1; }
@@ -40,7 +40,7 @@ fi
 
 # 32-битная сборка, если нужен старый Windows
 if command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
-    i686-w64-mingw32-gcc $WINFLAGS -o "$DIST/setup-32.exe" src/setup.c -ladvapi32 -lshell32
+    i686-w64-mingw32-gcc $WINFLAGS -o "$DIST/setup-32.exe" src/setup.c -ladvapi32 -lshell32 -lole32
 fi
 
 # установщик для Linux — тот же исходник, вдруг кому понадобится

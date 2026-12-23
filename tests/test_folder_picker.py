@@ -1,0 +1,176 @@
+"""Integration tests for SS-01; only synthetic files in temporary directories.
+
+Run on Linux: python3 -m unittest discover -s tests -v
+The Windows folder dialog and registry need separate native Windows QA.
+"""
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parents[1] / "src/setup.c"
+JAR = "SemiSim-2.2.1.jar"
+CFG = b"app.classpath=$APPDIR/SemiSim-2.2.1.jar\n"
+PATCH = b"synthetic translation, not a game file"
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None
+            for p in root.rglob("*")}
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("gcc"), "Linux + gcc required")
+class FolderPickerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        cls.binary = Path(cls.build.name) / "setup"
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-o", str(cls.binary), str(SOURCE)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.install = self.root / "Установщик с пробелами"
+        self.install.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.exe = self.install / "setup"
+        shutil.copy2(self.binary, self.exe)
+        # Exact trailer format; no original game or actual translation data.
+        offset = self.exe.stat().st_size
+        with self.exe.open("ab") as f:
+            f.write(b"SEMISIMPAYL" + struct.pack("<i", 1))
+            f.write(b"ru-patch.jar".ljust(64, b"\0"))
+            f.write(struct.pack("<i", len(PATCH)) + PATCH)
+            f.write(b"SEMISIMEND" + struct.pack("<q", offset))
+        self.env = dict(os.environ, HOME=str(self.home),
+                        XDG_DATA_HOME=str(self.home / "xdg"))
+
+    def game(self, location):
+        app = location / "lib/app"
+        app.mkdir(parents=True)
+        (app / JAR).write_bytes(b"synthetic original")
+        (app / "SemiSim.cfg").write_bytes(CFG)
+        return location
+
+    def run_installer(self, answers="", *args, expected=0):
+        proc = subprocess.run([str(self.exe), *map(str, args)], input=answers,
+                              capture_output=True, text=True, env=self.env,
+                              cwd=self.root, timeout=10)
+        self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+        return proc.stdout + proc.stderr
+
+    def assert_installed(self, game):
+        app = game / "lib/app"
+        self.assertEqual((app / JAR).read_bytes(), b"synthetic original")
+        self.assertEqual((app / "ru-patch.jar").read_bytes(), PATCH)
+        self.assertEqual((app / "SemiSim.cfg").read_bytes(),
+                         b"app.classpath=$APPDIR/ru-patch.jar\n" + CFG)
+        self.assertFalse(any(self.install.glob(".semisim_payload_*")))
+
+    def test_explicit_cyrillic_space_path(self):
+        game = self.game(self.root / "отдельная папка" / "Игра SemiSim")
+        self.assertIn(str(game), self.run_installer("y\n", game))
+        self.assert_installed(game)
+
+    def test_manual_picker_when_not_found(self):
+        game = self.game(self.root / "другой диск" / "SemiSim")
+        output = self.run_installer(f"m\n{game}\ny\n")
+        self.assertIn("автоматически не найдена", output)
+        self.assert_installed(game)
+
+    def test_missing_game_cancel_no_writes(self):
+        before = snapshot(self.root)
+        output = self.run_installer("\n")
+        self.assertIn("автоматически не найдена", output)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_invalid_manual_folder_then_cancel(self):
+        invalid = self.root / "не игра"
+        (invalid / "lib/app").mkdir(parents=True)
+        (invalid / "lib/app" / JAR).write_bytes(b"no cfg")
+        before = snapshot(self.root)
+        output = self.run_installer(f"m\n{invalid}\n\n")
+        self.assertIn("не содержит JAR и CFG", output)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_invalid_explicit_folder_no_writes(self):
+        invalid = self.root / "wrong"
+        invalid.mkdir()
+        before = snapshot(self.root)
+        self.run_installer("y\n", invalid, expected=1)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_invalid_config_no_writes(self):
+        game = self.game(self.root / "wrong config")
+        (game / "lib/app/SemiSim.cfg").write_bytes(b"not an application config")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=1)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_manual_picker_cancel_no_writes(self):
+        before = snapshot(self.root)
+        self.run_installer("m\n\n")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_cancel_install_and_rollback_no_writes(self):
+        game = self.game(self.install / "SemiSim")
+        before = snapshot(self.root)
+        self.run_installer("1\nn\n")
+        self.assertEqual(snapshot(self.root), before)
+        self.run_installer("1\ny\n")
+        self.assert_installed(game)
+        before = snapshot(self.root)
+        self.run_installer("1\nn\n")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_multiple_candidates_choose_second(self):
+        games = [self.game(self.install / "Game one"),
+                 self.game(self.home / "Игра два")]
+        # Discovery order starts at installer, then profile.
+        before = snapshot(games[0])
+        output = self.run_installer("2\ny\n")
+        self.assertIn(f"1) {games[0]}", output)
+        self.assertIn(f"2) {games[1]}", output)
+        self.assertEqual(snapshot(games[0]), before)
+        self.assert_installed(games[1])
+
+    def test_steam_libraries_current_legacy_and_dedup(self):
+        steam = self.home / ".local/share/Steam"
+        primary = self.game(steam / "steamapps/common/SemiSim")
+        extra = self.root / "Steam библиотека"
+        game = self.game(extra / "steamapps/common/SemiSim")
+        legacy = self.root / "отдельная библиотека"
+        third = self.game(legacy / "steamapps/common/SemiSim")
+        (steam / "steamapps/libraryfolders.vdf").write_text(
+            '"libraryfolders" {\n'
+            f'"0" {{ "path" "{steam}" "apps" {{ "4864110" "0" }} }}\n'
+            f'"1" {{ "path" "{extra}" }}\n'
+            f'"2" "{legacy}"\n'
+            f'"3" {{ "path" "{extra}" }}\n'
+            '}\n', encoding="utf-8")
+        before = snapshot(self.root)
+        output = self.run_installer("\n")
+        listed = re.findall(r"^  \d+\) (.*)$", output, re.MULTILINE)
+        self.assertEqual(set(listed), {str(primary), str(game), str(third)})
+        self.assertEqual(len(listed), 3)
+        self.assertEqual(snapshot(self.root), before)
+        before_primary, before_third = snapshot(primary), snapshot(third)
+        self.run_installer(f"{listed.index(str(game)) + 1}\ny\n")
+        self.assert_installed(game)
+        self.assertEqual(snapshot(primary), before_primary)
+        self.assertEqual(snapshot(third), before_third)
+
+
+if __name__ == "__main__":
+    unittest.main()
