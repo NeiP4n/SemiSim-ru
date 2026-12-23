@@ -232,18 +232,20 @@ static int self_dir(char *out, size_t n)
 /* Only our own exact classpath entry is removed; keep other cfg bytes,
  * including newline style and comments mentioning the patch. */
 #define PATCH_LINE "app.classpath=$APPDIR/" PATCH_NAME
+#define PATCH_LINE_WIN "app.classpath=$APPDIR\\" PATCH_NAME
 static int is_patch_line(const char *line)
 {
     size_t n = strcspn(line, "\r\n");
-    return n == strlen(PATCH_LINE) && !memcmp(line, PATCH_LINE, n);
+    return (n == strlen(PATCH_LINE) && !memcmp(line, PATCH_LINE, n)) ||
+           (n == strlen(PATCH_LINE_WIN) && !memcmp(line, PATCH_LINE_WIN, n));
 }
 
-static int change_classpath(const char *game, int install)
+static int change_classpath(const char *app, int install)
 {
     char cfg[PATH_CAP], tmp[PATH_CAP], line[4096];
     FILE *in, *out;
     int inserted = 0, start = 1, ok = 1;
-    if (!join(cfg, sizeof cfg, game, "lib/app/" CFG_NAME) ||
+    if (!join(cfg, sizeof cfg, app, CFG_NAME) ||
         !append_suffix(tmp, sizeof tmp, cfg, ".tmp")) return 0;
     in = fopen(cfg, "rb");
     if (!in) return 0;
@@ -256,7 +258,10 @@ static int change_classpath(const char *game, int install)
             continue;
         }
         if (install && !inserted && start && !strncmp(line, "app.classpath=", 14)) {
-            if (fputs(PATCH_LINE, out) == EOF ||
+            const char *entry = line + 14;
+            const char *patch_line = !strncmp(entry, "$APPDIR\\", 8)
+                ? PATCH_LINE_WIN : PATCH_LINE;
+            if (fputs(patch_line, out) == EOF ||
                 fputs(strstr(line, "\r\n") ? "\r\n" : "\n", out) == EOF) ok = 0;
             inserted = 1;
         }
@@ -273,26 +278,42 @@ static int change_classpath(const char *game, int install)
     return 1;
 }
 
+/* Returns 1 for an exact active patch entry, 0 if absent, -1 on I/O error. */
+static int patch_in_classpath(const char *app)
+{
+    char path[PATH_CAP], line[4096];
+    FILE *cfg;
+    int active = 0, start = 1;
+    if (!join(path, sizeof path, app, CFG_NAME) || !(cfg = fopen(path, "rb")))
+        return -1;
+    while (fgets(line, sizeof line, cfg)) {
+        int complete = strchr(line, '\n') != NULL || feof(cfg);
+        if (start && complete && is_patch_line(line)) active = 1;
+        start = complete;
+    }
+    if (ferror(cfg)) active = -1;
+    fclose(cfg);
+    return active;
+}
+
 /* Russian help is only replaced when the original exists and can be saved.
  * Do not overwrite pre-existing backups or report success after a failed I/O. */
-static int help_paths(const char *game, int index, char *target, char *backup)
+static int help_paths(const char *app, int index, char *target, char *backup)
 {
     const char *names[] = { HELP_NAMES };
-    char app[PATH_CAP];
-    return join(app, sizeof app, game, "lib/app") &&
-           join(target, PATH_CAP, app, names[index]) &&
+    return join(target, PATH_CAP, app, names[index]) &&
            append_suffix(backup, PATH_CAP, target, BACKUP_EXT);
 }
 
-static int install_translation(const char *game, const char *patch_src,
+static int install_translation(const char *app, const char *patch_src,
                                const char *help_src[2])
 {
     char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
     int i, backed[2] = {0, 0}, patched = 0;
-    if (!join(patch, sizeof patch, game, "lib/app/" PATCH_NAME) ||
+    if (!join(patch, sizeof patch, app, PATCH_NAME) ||
         file_exists(patch) || is_directory(patch)) return 0;
     for (i = 0; i < 2; i++) {
-        if (!help_paths(game, i, target[i], backup[i])) return 0;
+        if (!help_paths(app, i, target[i], backup[i])) return 0;
         if (help_src[i] && file_exists(help_src[i]) &&
             (is_directory(target[i]) || file_exists(backup[i]) || is_directory(backup[i])))
             return 0;
@@ -305,7 +326,7 @@ static int install_translation(const char *game, const char *patch_src,
     }
     if (!copy_file(patch_src, patch)) goto failed;
     patched = 1;
-    if (!change_classpath(game, 1)) goto failed;
+    if (!change_classpath(app, 1)) goto failed;
     return 1;
 failed:
     if (patched) (void)remove(patch);
@@ -315,22 +336,21 @@ failed:
     return 0;
 }
 
-static int rollback_translation(const char *game)
+static int rollback_translation(const char *app)
 {
     char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
     int i;
-    if (!join(patch, sizeof patch, game, "lib/app/" PATCH_NAME)) return 0;
+    if (!join(patch, sizeof patch, app, PATCH_NAME)) return 0;
     for (i = 0; i < 2; i++)
-        if (!help_paths(game, i, target[i], backup[i]) || is_directory(backup[i]))
+        if (!help_paths(app, i, target[i], backup[i]) || is_directory(backup[i]))
             return 0;
     for (i = 0; i < 2; i++)
         if (file_exists(backup[i]) && !copy_file(backup[i], target[i]))
             return 0;
-    /* Keep the patch until the cfg no longer references it. */
-    if (!change_classpath(game, 0)) return 0;
-    /* Keep the patch as a retry marker until help backups are cleaned up. */
+    /* Keep the active marker until help backups are cleaned up. */
     for (i = 0; i < 2; i++)
         if (file_exists(backup[i]) && remove(backup[i]) != 0) return 0;
+    if (!change_classpath(app, 0)) return 0;
     if (file_exists(patch) && remove(patch) != 0) return 0;
     return 1;
 }
@@ -376,8 +396,8 @@ static int version_from_jar(const char *name, char *out, size_t n)
 }
 
 typedef struct {
-    int jars;                 /* сколько JAR игры нашлось в lib/app */
-    int present;              /* есть ли в lib/app признаки игры */
+    int jars;                 /* сколько JAR игры нашлось в каталоге приложения */
+    int present;              /* есть ли признаки игры в каталоге приложения */
     char jar[MAX_JAR_NAME];   /* имя первого JAR игры */
     char second[MAX_JAR_NAME];/* имя второго JAR, чтобы заметить неоднозначность */
 } AppInfo;
@@ -392,12 +412,12 @@ static void note_jar(AppInfo *info, const char *name)
     info->jars++;
 }
 
-/* Осмотреть <game>/lib/app: какие JAR игры там лежат и есть ли признаки игры. */
-static void inspect_app_dir(const char *game, AppInfo *info)
+/* Inspect an individual app directory. */
+static void inspect_app_dir(const char *app, AppInfo *info)
 {
-    char app[PATH_CAP], cfg[PATH_CAP], xml[PATH_CAP];
+    char cfg[PATH_CAP], xml[PATH_CAP];
     memset(info, 0, sizeof *info);
-    if (!join(app, sizeof app, game, "lib/app") || !is_directory(app) ||
+    if (!is_directory(app) ||
         !join(cfg, sizeof cfg, app, CFG_NAME) || !join(xml, sizeof xml, app, JPACKAGE_XML))
         return;
     if (file_exists(cfg) || file_exists(xml))
@@ -438,16 +458,36 @@ static void inspect_app_dir(const char *game, AppInfo *info)
         info->present = 1;
 }
 
-/* Версия из lib/app/.jpackage.xml: атрибут app-version="x" или
+/* Windows jpackage layout app/; Linux lib/app/. Never pick an
+ * arbitrary one if both layouts contain game markers. */
+static int locate_app(const char *game, char *app, AppInfo *info)
+{
+    const char *layouts[] = {"app", "lib/app"};
+    int i, found = 0;
+    for (i = 0; i < 2; i++) {
+        char candidate[PATH_CAP];
+        AppInfo current;
+        if (!join(candidate, sizeof candidate, game, layouts[i])) continue;
+        inspect_app_dir(candidate, &current);
+        if (!current.present) continue;
+        if (found) return -1;
+        strcpy(app, candidate);
+        *info = current;
+        found = 1;
+    }
+    return found;
+}
+
+/* Версия из .jpackage.xml в выбранном каталоге: атрибут app-version="x" или
  * элемент <app-version>x</app-version>. Формат не важен, важен текст версии. */
-static int version_from_jpackage(const char *game, char *out, size_t n)
+static int version_from_jpackage(const char *app, char *out, size_t n)
 {
     char path[PATH_CAP], buf[16384];
     FILE *f;
     size_t got, len;
     char *p, *start, *end;
 
-    snprintf(path, sizeof path, "%s/lib/app/" JPACKAGE_XML, game);
+    if (!join(path, sizeof path, app, JPACKAGE_XML)) return 0;
     f = fopen(path, "rb");
     if (!f)
         return 0;
@@ -492,7 +532,7 @@ enum {
 
 /* Определить фактические версию и JAR игры в папке.
  * Возвращает GAME_NONE, GAME_VERSION_OK или GAME_VERSION_UNKNOWN. */
-static int detect_game(const char *game, char *version, size_t vn,
+static int detect_game(const char *game, char *app, char *version, size_t vn,
                        char *jar, size_t jn)
 {
     AppInfo info;
@@ -502,9 +542,11 @@ static int detect_game(const char *game, char *version, size_t vn,
         version[0] = 0;
     if (jar && jn)
         jar[0] = 0;
-    inspect_app_dir(game, &info);
-    if (!info.present)
-        return GAME_NONE;
+    {
+        int located = locate_app(game, app, &info);
+        if (located < 0) return GAME_VERSION_UNKNOWN;
+        if (!located) return GAME_NONE;
+    }
     if (info.jars != 1)
         return GAME_VERSION_UNKNOWN;   /* два JAR игры — непонятно, какой основной */
     if (info.jars == 1) {
@@ -512,7 +554,7 @@ static int detect_game(const char *game, char *version, size_t vn,
             snprintf(jar, jn, "%s", info.jar);
         if (version_from_jar(info.jar, found, sizeof found)) {
             char xml[MAX_VERSION];
-            if (version_from_jpackage(game, xml, sizeof xml) && strcmp(found, xml))
+            if (version_from_jpackage(app, xml, sizeof xml) && strcmp(found, xml))
                 return GAME_VERSION_UNKNOWN;
             if (version && vn)
                 snprintf(version, vn, "%s", found);
@@ -520,7 +562,7 @@ static int detect_game(const char *game, char *version, size_t vn,
         }
     }
     /* JAR без версии в имени: смотрим .jpackage.xml. */
-    if (version_from_jpackage(game, found, sizeof found)) {
+    if (version_from_jpackage(app, found, sizeof found)) {
         if (version && vn)
             snprintf(version, vn, "%s", found);
         return GAME_VERSION_OK;
@@ -528,12 +570,12 @@ static int detect_game(const char *game, char *version, size_t vn,
     return GAME_VERSION_UNKNOWN;
 }
 
-static int usable_cfg(const char *game, const char *jar)
+static int usable_cfg(const char *app, const char *jar)
 {
     char path[PATH_CAP], line[4096];
     FILE *cfg;
     int seen = 0, conflict = 0;
-    if (!join(path, sizeof path, game, "lib/app/" CFG_NAME) ||
+    if (!join(path, sizeof path, app, CFG_NAME) ||
         !(cfg = fopen(path, "rb"))) return 0;
     while (fgets(line, sizeof line, cfg)) {
         const char *name, *sep, *value;
@@ -559,15 +601,17 @@ static int usable_cfg(const char *game, const char *jar)
 static int valid_game(const char *dir)
 {
     AppInfo info;
+    char app[PATH_CAP];
+    int located;
     if (strlen(dir) >= PATH_CAP - 128 || !is_directory(dir)) return 0;
-    inspect_app_dir(dir, &info);
-    return info.present && usable_cfg(dir, NULL);
+    located = locate_app(dir, app, &info);
+    return located < 0 || (located > 0 && usable_cfg(app, NULL));
 }
 
-static int validate_version(const char *game)
+static int validate_version(const char *game, char *app)
 {
     char version[MAX_VERSION], jar[MAX_JAR_NAME], message[TEXT_CAP];
-    int st = detect_game(game, version, sizeof version, jar, sizeof jar);
+    int st = detect_game(game, app, version, sizeof version, jar, sizeof jar);
     if (st == GAME_NONE) {
         snprintf(message, sizeof message, "Игра SemiSim не найдена в папке:\n%s\n"
                  "Поддерживаемая версия: " SUPPORTED_VERSION, game);
@@ -586,11 +630,11 @@ static int validate_version(const char *game)
         fail(message);
         return EXIT_BAD_VER;
     }
-    if (!usable_cfg(game, jar)) {
+    if (!usable_cfg(app, jar)) {
         fail("Некорректный CFG: нет classpath или он противоречит найденному JAR. Файлы не изменены.");
         return EXIT_UNKNOWN_VER;
     }
-    fprintf(stderr, "Версия игры: %s (поддерживаемая)\n", version);
+    fprintf(stderr, "Версия игры: %s (поддерживаемая); каталог приложения: %s\n", version, app);
     return 0;
 }
 
@@ -1079,12 +1123,12 @@ static void fail(const char *text)
 int main(int argc, char **argv)
 {
     char base[PATH_CAP], game[PATH_CAP];
-    char src[PATH_CAP], probe[PATH_CAP];
+    char src[PATH_CAP], app[PATH_CAP], checked_app[PATH_CAP];
     char text[TEXT_CAP];
     char fallback_help[2][PATH_CAP];
     const char *help_src[2] = {NULL, NULL};
     const char *explicit_path = argc > 1 ? argv[1] : NULL;
-    int embedded, selected;
+    int embedded, selected, active;
 #ifdef _WIN32
     char utf8_arg[PATH_CAP];
     int wide_argc;
@@ -1113,17 +1157,23 @@ int main(int argc, char **argv)
         return selected < 0 ? -selected : 0;
     }
     fprintf(stderr, "Папка игры: %s\n", game);
-    { int rc = validate_version(game); if (rc) return rc; }
+    { int rc = validate_version(game, app); if (rc) return rc; }
 
-    /* Повторный запуск: бэкап есть — это откат */
-    join(probe, sizeof probe, game, "lib/app/" PATCH_NAME);
-    if (file_exists(probe)) {
+    /* Only the selected CFG decides whether a translation is active. */
+    active = patch_in_classpath(app);
+    if (active < 0) { fail("Не удалось прочитать classpath."); return 1; }
+    if (active) {
         snprintf(text, sizeof text,
                  "Русский перевод уже установлен в эту копию игры.\n"
                  "Вернуть английский оригинал?\n\n%s", game);
         if (confirm(text)) {
-            { int rc = validate_version(game); if (rc) return rc; }
-            if (!rollback_translation(game)) {
+            { int rc = validate_version(game, checked_app); if (rc) return rc;
+                if (!same_path(app, checked_app) || patch_in_classpath(app) != active) {
+                    fail("Папка или classpath изменились после выбора. Файлы не изменены.");
+                    return 1;
+                }
+            }
+            if (!rollback_translation(app)) {
                 fail("Не удалось полностью отменить перевод. Резервные копии сохранены, если восстановление не удалось.");
                 return 1;
             }
@@ -1145,7 +1195,12 @@ int main(int argc, char **argv)
     }
 
     /* Подтверждение уже получено. До него не создаём даже временные файлы. */
-    { int rc = validate_version(game); if (rc) return rc; }
+    { int rc = validate_version(game, checked_app); if (rc) return rc;
+        if (!same_path(app, checked_app) || patch_in_classpath(app) != active) {
+            fail("Папка или classpath изменились после выбора. Файлы не изменены.");
+            return 1;
+        }
+    }
     atexit(cleanup_temp);
     embedded = extract_payload(base);
     if (embedded < 0) {
@@ -1168,7 +1223,7 @@ int main(int argc, char **argv)
         help_src[0] = fallback_help[0];
     if (!help_src[1] && join(fallback_help[1], PATH_CAP, base, PAYLOAD_H2))
         help_src[1] = fallback_help[1];
-    if (!install_translation(game, src, help_src)) {
+    if (!install_translation(app, src, help_src)) {
         fail("Не удалось установить перевод. Проверьте права записи и резервные копии.");
         return 1;
     }

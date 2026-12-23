@@ -19,11 +19,12 @@
     New-Item -ItemType Directory (Join-Path $installer 'payload') | Out-Null
     Set-Content -NoNewline (Join-Path $installer 'payload\ru-patch.jar') 'fake patch'
 
-    function New-FakeGame([string] $gamePath) {
-        $app = Join-Path $gamePath 'lib\app'
+    function New-FakeGame([string] $gamePath, [string] $layout = 'app') {
+        $app = Join-Path $gamePath $layout
         New-Item -ItemType Directory -Path $app -Force | Out-Null
         Set-Content -NoNewline (Join-Path $app 'SemiSim-2.2.1.jar') 'fake original'
-        Set-Content (Join-Path $app 'SemiSim.cfg') 'app.classpath=$APPDIR/SemiSim-2.2.1.jar'
+        Set-Content (Join-Path $app 'SemiSim.cfg') 'app.classpath=$APPDIR\SemiSim-2.2.1.jar'
+        Set-Content (Join-Path $app '.jpackage.xml') '<app-version>2.2.1</app-version>'
     }
     function Get-TestSnapshot {
         Get-ChildItem $root -Recurse -File | Sort-Object FullName |
@@ -41,7 +42,7 @@
    после `$before = Get-TestSnapshot` не выдаёт отличий.
 2. Создать `$first = Join-Path $installer 'Первая копия'` и
    `$second = Join-Path $homeDir 'Вторая копия'`; вызвать New-FakeGame для
-   обеих. Запустить и выбрать «Нет» у первой, «Да» у второй. На финальном
+   обеих (для второй передать второй аргумент `lib\app`, чтобы проверить Linux layout). Запустить и выбрать «Нет» у первой, «Да» у второй. На финальном
    подтверждении нажать «Отмена»: ни один файл не изменён. Повторить,
    согласиться: меняются только выбранные CFG и ru-patch.jar, первый
    оригинал и обе копии JAR не меняются.
@@ -58,8 +59,13 @@
    должен выбрать именно её и дождаться подтверждения. Аргумент с
    несуществующим путём или неверным CFG: сообщение об ошибке,
    контрольные снимки не изменились.
-6. Повторный запуск для установленной тестовой копии: отменить откат;
-   контрольные снимки не изменились.
+6. До установки в Windows-копии создать старый `$first\ru-patch.jar`
+   с произвольным текстом. CFG его не ссылается. Установщик должен предложить
+   установку, не откат, и создать новый patch в `$first\app`; старый корневой
+   файл оставить неизменным. Повторный запуск: отменить откат; снимки не
+   изменились. Подтвердить откат: весь исходный снимок восстановлен.
+7. Проверить обе формы записи classpath (с `/` и `\`) и обе схемы каталогов.
+   Два layout с признаками игры в одной папке должны быть заблокированы.
 
 Локальные автоматизированные тесты Linux:
 `python3 -m unittest discover -s tests -v`. Они используют встроенный

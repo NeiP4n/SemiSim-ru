@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/setup.c"
@@ -210,6 +211,122 @@ class FolderPickerTests(unittest.TestCase):
         self.assertIn(f"2) {games[1]}", output)
         self.assertEqual(snapshot(games[0]), before)
         self.assert_installed(games[1])
+
+    def windows_game(self, location, version="2.2.1", jar_name=None):
+        app = location / "app"
+        app.mkdir(parents=True)
+        jar_name = jar_name or f"SemiSim-{version}.jar"
+        (app / jar_name).write_bytes(b"synthetic original")
+        (app / "SemiSim.cfg").write_bytes(
+            b"[Application]\r\n" + f"app.classpath=$APPDIR\\{jar_name}\r\n".encode() +
+            b"app.mainclass=Main\r\n")
+        (app / ".jpackage.xml").write_text(f'<app-version>{version}</app-version>')
+        (app / "README.html").write_bytes(b"original help")
+        (app / "examples.html").write_bytes(b"original examples")
+        return location
+
+    def test_windows_layout_discovery_selection_and_cancel(self):
+        game = self.windows_game(self.install / "Windows игра")
+        self.game(self.home / "Linux копия")
+        before = snapshot(self.root)
+        text = self.run_installer("1\nn\n")
+        self.assertIn(str(game), text)
+        self.assertIn("Linux копия", text)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_windows_layout_wrong_version_no_writes(self):
+        game = self.windows_game(self.root / "Windows версия", version="2.3.0")
+        before = snapshot(self.root)
+        output = self.run_installer("y\n", game, expected=4)
+        self.assertIn("2.3.0", output)
+        self.assertIn("2.2.1", output)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_windows_layout_unversioned_jar_uses_xml(self):
+        game = self.windows_game(self.root / "Windows xml", jar_name="SemiSim.jar")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game)
+        self.assertTrue((game / "app" / "ru-patch.jar").is_file())
+        self.run_installer("y\n", game)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_both_layouts_in_same_game_fail_closed(self):
+        game = self.windows_game(self.root / "ambiguous")
+        self.game(game)
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=3)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_inactive_app_patch_not_treated_as_installed(self):
+        game = self.windows_game(self.root / "inactive")
+        (game / "app" / "ru-patch.jar").write_bytes(b"unowned existing file")
+        before = snapshot(self.root)
+        output = self.run_installer("y\n", game, expected=1)
+        self.assertIn("Установить русский перевод", output)
+        self.assertNotIn("Вернуть английский оригинал?", output)
+        self.assertEqual(snapshot(self.root), before)
+
+    @unittest.skipUnless(shutil.which("java"), "Java runtime required for actual classpath launch")
+    def test_windows_layout_install_launch_rollback_real_jvm(self):
+        game = self.windows_game(self.root / "Игра Windows с пробелами")
+        app = game / "app"
+        # Nee's exact finding: old unrelated patch in root, not in CFG.
+        (game / "ru-patch.jar").write_bytes(b"old root patch; leave untouched")
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"translated help")
+        (payload / "examples.html").write_bytes(b"translated examples")
+        # Use real tiny JARs made only from synthetic Java source.
+        def make_jar(path, output):
+            with tempfile.TemporaryDirectory() as work:
+                source = Path(work) / "Main.java"
+                source.write_text('public class Main {public static void main(String[] args) '
+                                  '{System.out.println("' + output + '");}}')
+                if shutil.which("javac"):
+                    compiler = ["javac"]
+                else:
+                    compiler = ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main"]
+                subprocess.run([*compiler, "-d", work, str(source)], check=True,
+                               capture_output=True, timeout=30)
+                with zipfile.ZipFile(path, "w") as z:
+                    z.write(Path(work) / "Main.class", "Main.class")
+
+        make_jar(app / JAR, "ORIGINAL")
+        make_jar(payload / "ru-patch.jar", "TRANSLATED")
+        # Use freshly built installer without embedded dummy bytes in this test.
+        shutil.copy2(self.binary, self.exe)
+
+        def launch():
+            entries = []
+            main = None
+            for line in (app / "SemiSim.cfg").read_text().splitlines():
+                if line.startswith("app.classpath="):
+                    value = line.split("=", 1)[1]
+                    self.assertTrue(value.startswith(("$APPDIR/", "$APPDIR\\")))
+                    entries.append(str(app / value[8:].replace("\\", "/")))
+                elif line.startswith("app.mainclass="):
+                    main = line.split("=", 1)[1]
+            return subprocess.check_output(["java", "-cp", os.pathsep.join(entries), main],
+                                           text=True, timeout=30).strip()
+
+        before = snapshot(self.root)
+        self.assertEqual(launch(), "ORIGINAL")
+        self.run_installer("n\n", game)
+        self.assertEqual(snapshot(self.root), before)
+        output = self.run_installer("y\n", game)
+        self.assertIn("Установить русский перевод", output)
+        self.assertNotIn("Вернуть английский оригинал?", output)
+        self.assertIn(b"app.classpath=$APPDIR\\ru-patch.jar\r\n", (app / "SemiSim.cfg").read_bytes())
+        self.assertEqual((game / "ru-patch.jar").read_bytes(), before[str((game / "ru-patch.jar").relative_to(self.root))])
+        self.assertEqual((app / JAR).read_bytes(), before[str((app / JAR).relative_to(self.root))])
+        self.assertEqual(launch(), "TRANSLATED")
+        installed = snapshot(self.root)
+        self.run_installer("n\n", game)
+        self.assertEqual(snapshot(self.root), installed)
+        output = self.run_installer("y\n", game)
+        self.assertIn("Вернуть английский оригинал?", output)
+        self.assertEqual(launch(), "ORIGINAL")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_steam_libraries_current_legacy_and_dedup(self):
         steam = self.home / ".local/share/Steam"
