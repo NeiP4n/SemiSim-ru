@@ -33,10 +33,16 @@
 #define PATH_SEP '/'
 #endif
 
-#define JAR_NAME      "SemiSim-2.2.1.jar"
+#define SUPPORTED_VERSION "2.2.1"
+#define GAME_JAR_PREFIX "SemiSim"
+#define JPACKAGE_XML ".jpackage.xml"
+#define MAX_VERSION 64
+#define MAX_JAR_NAME 256
+#define EXIT_NO_GAME 2
+#define EXIT_UNKNOWN_VER 3
+#define EXIT_BAD_VER 4
 #define CFG_NAME      "SemiSim.cfg"
 #define PATCH_NAME    "ru-patch.jar"
-#define MARKER        "lib/app/" JAR_NAME
 #define HELP_NAMES    "README.html", "examples.html"
 #define PAYLOAD_JAR   "payload/" PATCH_NAME
 #define PAYLOAD_H1    "payload/README.html"
@@ -77,7 +83,8 @@ static int path_rename(const char *from, const char *to)
 {
     wchar_t wfrom[PATH_CAP], wto[PATH_CAP];
     return (wide_path(from, wfrom, PATH_CAP) && wide_path(to, wto, PATH_CAP))
-        ? _wrename(wfrom, wto) : -1;
+        ? (MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1)
+        : -1;
 }
 
 #define fopen path_fopen
@@ -155,7 +162,7 @@ static int copy_file(const char *from, const char *to)
         fprintf(stderr, "не удалось прочитать %s\n", from);
         return 0;
     }
-    out = fopen(tmp, "wb");
+    out = fopen(tmp, "wbx");
     if (!out) {
         fclose(in);
         fprintf(stderr, "не удалось записать %s\n", tmp);
@@ -170,12 +177,12 @@ static int copy_file(const char *from, const char *to)
             return 0;
         }
     }
-    fclose(in);
-    if (fclose(out) != 0) {
-        remove(tmp);
-        return 0;
+    {
+        int ok = !ferror(in);
+        fclose(in);
+        if (fclose(out) != 0) ok = 0;
+        if (!ok) { remove(tmp); return 0; }
     }
-    remove(to);
     if (rename(tmp, to) != 0) {
         remove(tmp);
         fprintf(stderr, "не удалось заменить %s\n", to);
@@ -222,76 +229,110 @@ static int self_dir(char *out, size_t n)
     return 1;
 }
 
-/* Дописать наш classpath ПЕРЕД игровым: JVM берёт первый найденный класс,
- * поэтому перевод перекрывает оригинал, а файлы игры остаются нетронутыми. */
-static int add_classpath(const char *game)
+/* Only our own exact classpath entry is removed; keep other cfg bytes,
+ * including newline style and comments mentioning the patch. */
+#define PATCH_LINE "app.classpath=$APPDIR/" PATCH_NAME
+static int is_patch_line(const char *line)
 {
-    char cfg[PATH_CAP], line[512], tmp[PATH_CAP];
-    FILE *in, *out;
-    int written = 0;
-
-    snprintf(cfg, sizeof cfg, "%s/lib/app/" CFG_NAME, game);
-    if (!append_suffix(tmp, sizeof tmp, cfg, ".tmp")) return 0;
-    in = fopen(cfg, "r");
-    if (!in)
-        return 0;
-    out = fopen(tmp, "w");
-    if (!out) {
-        fclose(in);
-        return 0;
-    }
-    while (fgets(line, sizeof line, in)) {
-        if (strstr(line, PATCH_NAME))
-            continue;                     /* не плодим дубли */
-        if (!written && strncmp(line, "app.classpath=", 14) == 0) {
-            /* наш classpath должен идти раньше игрового; вставляем один раз,
-             * иначе строка продублируется по числу classpath в cfg */
-            fprintf(out, "app.classpath=$APPDIR/%s\n", PATCH_NAME);
-            written = 1;
-        }
-        fputs(line, out);
-    }
-    fclose(in);
-    if (fclose(out) != 0) {
-        remove(tmp);
-        return 0;
-    }
-    if (written) {
-        remove(cfg);
-        if (rename(tmp, cfg) != 0) {
-            remove(tmp);
-            return 0;
-        }
-    } else {
-        remove(tmp);
-    }
-    return written;
+    size_t n = strcspn(line, "\r\n");
+    return n == strlen(PATCH_LINE) && !memcmp(line, PATCH_LINE, n);
 }
 
-/* Убрать наш classpath — откат. */
-static void remove_classpath(const char *game)
+static int change_classpath(const char *game, int install)
 {
-    char cfg[PATH_CAP], line[512], tmp[PATH_CAP];
+    char cfg[PATH_CAP], tmp[PATH_CAP], line[4096];
     FILE *in, *out;
-    snprintf(cfg, sizeof cfg, "%s/lib/app/" CFG_NAME, game);
-    if (!append_suffix(tmp, sizeof tmp, cfg, ".tmp")) return;
-    in = fopen(cfg, "r");
-    if (!in)
-        return;
-    out = fopen(tmp, "w");
-    if (!out) {
-        fclose(in);
-        return;
-    }
+    int inserted = 0, start = 1, ok = 1;
+    if (!join(cfg, sizeof cfg, game, "lib/app/" CFG_NAME) ||
+        !append_suffix(tmp, sizeof tmp, cfg, ".tmp")) return 0;
+    in = fopen(cfg, "rb");
+    if (!in) return 0;
+    out = fopen(tmp, "wbx");
+    if (!out) { fclose(in); return 0; }
     while (fgets(line, sizeof line, in)) {
-        if (strstr(line, PATCH_NAME))
+        int complete = strchr(line, '\n') != NULL || feof(in);
+        if (start && complete && is_patch_line(line)) {
+            start = complete;
             continue;
-        fputs(line, out);
+        }
+        if (install && !inserted && start && !strncmp(line, "app.classpath=", 14)) {
+            if (fputs(PATCH_LINE, out) == EOF ||
+                fputs(strstr(line, "\r\n") ? "\r\n" : "\n", out) == EOF) ok = 0;
+            inserted = 1;
+        }
+        if (fputs(line, out) == EOF) ok = 0;
+        start = complete;
     }
+    if (ferror(in)) ok = 0;
     fclose(in);
-    fclose(out);
-    remove(cfg);
-    rename(tmp, cfg);
+    if (fclose(out) != 0) ok = 0;
+    if (!ok || (install && !inserted) || rename(tmp, cfg) != 0) {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* Russian help is only replaced when the original exists and can be saved.
+ * Do not overwrite pre-existing backups or report success after a failed I/O. */
+static int help_paths(const char *game, int index, char *target, char *backup)
+{
+    const char *names[] = { HELP_NAMES };
+    char app[PATH_CAP];
+    return join(app, sizeof app, game, "lib/app") &&
+           join(target, PATH_CAP, app, names[index]) &&
+           append_suffix(backup, PATH_CAP, target, BACKUP_EXT);
+}
+
+static int install_translation(const char *game, const char *patch_src,
+                               const char *help_src[2])
+{
+    char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
+    int i, backed[2] = {0, 0}, patched = 0;
+    if (!join(patch, sizeof patch, game, "lib/app/" PATCH_NAME) ||
+        file_exists(patch) || is_directory(patch)) return 0;
+    for (i = 0; i < 2; i++) {
+        if (!help_paths(game, i, target[i], backup[i])) return 0;
+        if (help_src[i] && file_exists(help_src[i]) &&
+            (is_directory(target[i]) || file_exists(backup[i]) || is_directory(backup[i])))
+            return 0;
+    }
+    for (i = 0; i < 2; i++) {
+        if (!help_src[i] || !file_exists(help_src[i]) || !file_exists(target[i])) continue;
+        if (!copy_file(target[i], backup[i])) goto failed;
+        backed[i] = 1;
+        if (!copy_file(help_src[i], target[i])) goto failed;
+    }
+    if (!copy_file(patch_src, patch)) goto failed;
+    patched = 1;
+    if (!change_classpath(game, 1)) goto failed;
+    return 1;
+failed:
+    if (patched) (void)remove(patch);
+    for (i = 0; i < 2; i++)
+        if (backed[i] && copy_file(backup[i], target[i]))
+            (void)remove(backup[i]);
+    return 0;
+}
+
+static int rollback_translation(const char *game)
+{
+    char patch[PATH_CAP], target[2][PATH_CAP], backup[2][PATH_CAP];
+    int i;
+    if (!join(patch, sizeof patch, game, "lib/app/" PATCH_NAME)) return 0;
+    for (i = 0; i < 2; i++)
+        if (!help_paths(game, i, target[i], backup[i]) || is_directory(backup[i]))
+            return 0;
+    for (i = 0; i < 2; i++)
+        if (file_exists(backup[i]) && !copy_file(backup[i], target[i]))
+            return 0;
+    /* Keep the patch until the cfg no longer references it. */
+    if (!change_classpath(game, 0)) return 0;
+    /* Keep the patch as a retry marker until help backups are cleaned up. */
+    for (i = 0; i < 2; i++)
+        if (file_exists(backup[i]) && remove(backup[i]) != 0) return 0;
+    if (file_exists(patch) && remove(patch) != 0) return 0;
+    return 1;
 }
 
 static void notify(const char *text);
@@ -303,27 +344,254 @@ typedef struct {
     int count;
 } Candidates;
 
-/* JAR и конфиг обязательны, в том числе при ручном выборе. */
+/* Имя JAR игры: SemiSim.jar или SemiSim-<версия>.jar.
+ * Наш пакет ru-patch.jar и собранный SemiSim-<версия>-ru.jar не считаются. */
+static int is_game_jar_name(const char *name)
+{
+    size_t len = strlen(name);
+    if (len <= 7 || strncmp(name, GAME_JAR_PREFIX, 7) != 0)
+        return 0;
+    if (strcmp(name + len - 4, ".jar") != 0)
+        return 0;
+    if (len >= 14 && strcmp(name + len - 7, "-ru.jar") == 0)
+        return 0;
+    return 1;
+}
+
+/* Версия из имени SemiSim-<версия>.jar; для SemiSim.jar версии в имени нет. */
+static int version_from_jar(const char *name, char *out, size_t n)
+{
+    const char *start, *end;
+    size_t len;
+    if (strncmp(name, GAME_JAR_PREFIX "-", 8) != 0)
+        return 0;
+    start = name + 8;
+    end = name + strlen(name) - 4;
+    len = (size_t)(end - start);
+    if (len == 0 || len >= n)
+        return 0;
+    memcpy(out, start, len);
+    out[len] = 0;
+    return 1;
+}
+
+typedef struct {
+    int jars;                 /* сколько JAR игры нашлось в lib/app */
+    int present;              /* есть ли в lib/app признаки игры */
+    char jar[MAX_JAR_NAME];   /* имя первого JAR игры */
+    char second[MAX_JAR_NAME];/* имя второго JAR, чтобы заметить неоднозначность */
+} AppInfo;
+
+static void note_jar(AppInfo *info, const char *name)
+{
+    if (strlen(name) >= sizeof info->jar) { info->jars = 2; return; }
+    if (info->jars == 0)
+        strcpy(info->jar, name);
+    else if (info->jars == 1)
+        strcpy(info->second, name);
+    info->jars++;
+}
+
+/* Осмотреть <game>/lib/app: какие JAR игры там лежат и есть ли признаки игры. */
+static void inspect_app_dir(const char *game, AppInfo *info)
+{
+    char app[PATH_CAP], cfg[PATH_CAP], xml[PATH_CAP];
+    memset(info, 0, sizeof *info);
+    if (!join(app, sizeof app, game, "lib/app") || !is_directory(app) ||
+        !join(cfg, sizeof cfg, app, CFG_NAME) || !join(xml, sizeof xml, app, JPACKAGE_XML))
+        return;
+    if (file_exists(cfg) || file_exists(xml))
+        info->present = 1;
+#ifdef _WIN32
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE h;
+        char pattern[PATH_CAP], name[PATH_CAP];
+        wchar_t wide[PATH_CAP];
+        if (!join(pattern, sizeof pattern, app, "*") || !wide_path(pattern, wide, PATH_CAP)) return;
+        h = FindFirstFileW(wide, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (utf8_path(fd.cFileName, name, PATH_CAP) && is_game_jar_name(name))
+                    note_jar(info, name);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+#else
+    {
+        DIR *d = opendir(app);
+        struct dirent *entry;
+        if (d) {
+            while ((entry = readdir(d)) != NULL) {
+                char path[PATH_CAP];
+                if (is_game_jar_name(entry->d_name) &&
+                    join(path, sizeof path, app, entry->d_name) && file_exists(path))
+                    note_jar(info, entry->d_name);
+            }
+            closedir(d);
+        }
+    }
+#endif
+    if (info->jars > 0)
+        info->present = 1;
+}
+
+/* Версия из lib/app/.jpackage.xml: атрибут app-version="x" или
+ * элемент <app-version>x</app-version>. Формат не важен, важен текст версии. */
+static int version_from_jpackage(const char *game, char *out, size_t n)
+{
+    char path[PATH_CAP], buf[16384];
+    FILE *f;
+    size_t got, len;
+    char *p, *start, *end;
+
+    snprintf(path, sizeof path, "%s/lib/app/" JPACKAGE_XML, game);
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    got = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[got] = 0;
+    p = strstr(buf, "app-version");
+    if (!p)
+        return 0;
+    p += strlen("app-version");
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    if (*p == '=')
+        p++;
+    else if (*p != '>')
+        return 0;
+    while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
+        p++;
+    if (*p == '>') {
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+    }
+    start = p;
+    while (*p && strchr("0123456789abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ._+-", *p) != NULL)
+        p++;
+    end = p;
+    len = (size_t)(end - start);
+    if (len == 0 || len >= n)
+        return 0;
+    memcpy(out, start, len);
+    out[len] = 0;
+    return 1;
+}
+
+enum {
+    GAME_NONE = 0,        /* в папке нет игры */
+    GAME_VERSION_OK,      /* версия определена */
+    GAME_VERSION_UNKNOWN  /* игра есть, версию определить нельзя */
+};
+
+/* Определить фактические версию и JAR игры в папке.
+ * Возвращает GAME_NONE, GAME_VERSION_OK или GAME_VERSION_UNKNOWN. */
+static int detect_game(const char *game, char *version, size_t vn,
+                       char *jar, size_t jn)
+{
+    AppInfo info;
+    char found[MAX_VERSION];
+
+    if (version && vn)
+        version[0] = 0;
+    if (jar && jn)
+        jar[0] = 0;
+    inspect_app_dir(game, &info);
+    if (!info.present)
+        return GAME_NONE;
+    if (info.jars != 1)
+        return GAME_VERSION_UNKNOWN;   /* два JAR игры — непонятно, какой основной */
+    if (info.jars == 1) {
+        if (jar && jn)
+            snprintf(jar, jn, "%s", info.jar);
+        if (version_from_jar(info.jar, found, sizeof found)) {
+            char xml[MAX_VERSION];
+            if (version_from_jpackage(game, xml, sizeof xml) && strcmp(found, xml))
+                return GAME_VERSION_UNKNOWN;
+            if (version && vn)
+                snprintf(version, vn, "%s", found);
+            return GAME_VERSION_OK;
+        }
+    }
+    /* JAR без версии в имени: смотрим .jpackage.xml. */
+    if (version_from_jpackage(game, found, sizeof found)) {
+        if (version && vn)
+            snprintf(version, vn, "%s", found);
+        return GAME_VERSION_OK;
+    }
+    return GAME_VERSION_UNKNOWN;
+}
+
+static int usable_cfg(const char *game, const char *jar)
+{
+    char path[PATH_CAP], line[4096];
+    FILE *cfg;
+    int seen = 0, conflict = 0;
+    if (!join(path, sizeof path, game, "lib/app/" CFG_NAME) ||
+        !(cfg = fopen(path, "rb"))) return 0;
+    while (fgets(line, sizeof line, cfg)) {
+        const char *name, *sep, *value;
+        if (strncmp(line, "app.classpath=", 14) || is_patch_line(line)) continue;
+        seen = 1;
+        if (!jar) continue;
+        line[strcspn(line, "\r\n")] = 0;
+        value = line + 14;
+        name = strrchr(value, '/');
+        sep = strrchr(value, '\\');
+        if (sep && (!name || sep > name)) name = sep;
+        name = name ? name + 1 : value;
+        if (!strncmp(name, "SemiSim-", 8) && is_game_jar_name(name) && strcmp(name, jar))
+            conflict = 1;
+    }
+    if (ferror(cfg)) seen = 0;
+    fclose(cfg);
+    return seen && !conflict;
+}
+
+/* Discovery is deliberately broader than version eligibility. Users must
+ * be able to select a discovered unsupported copy and receive the diagnosis. */
 static int valid_game(const char *dir)
 {
-    char probe[PATH_CAP];
-    FILE *cfg;
-    char line[512];
-    int ok = 0;
-    if (strlen(dir) >= PATH_CAP - 128 || !is_directory(dir) ||
-        !join(probe, sizeof probe, dir, MARKER) || !file_exists(probe) ||
-        !join(probe, sizeof probe, dir, "lib/app/" CFG_NAME) || !file_exists(probe))
-        return 0;
-    cfg = fopen(probe, "r");
-    if (!cfg) return 0;
-    while (fgets(line, sizeof line, cfg))
-        if (strncmp(line, "app.classpath=", 14) == 0 &&
-            !strstr(line, PATCH_NAME)) {
-            ok = 1;
-            break;
-        }
-    fclose(cfg);
-    return ok;
+    AppInfo info;
+    if (strlen(dir) >= PATH_CAP - 128 || !is_directory(dir)) return 0;
+    inspect_app_dir(dir, &info);
+    return info.present && usable_cfg(dir, NULL);
+}
+
+static int validate_version(const char *game)
+{
+    char version[MAX_VERSION], jar[MAX_JAR_NAME], message[TEXT_CAP];
+    int st = detect_game(game, version, sizeof version, jar, sizeof jar);
+    if (st == GAME_NONE) {
+        snprintf(message, sizeof message, "Игра SemiSim не найдена в папке:\n%s\n"
+                 "Поддерживаемая версия: " SUPPORTED_VERSION, game);
+        fail(message);
+        return EXIT_NO_GAME;
+    }
+    if (st == GAME_VERSION_UNKNOWN) {
+        snprintf(message, sizeof message, "Не удалось определить версию SemiSim в папке:\n%s\n"
+                 "Поддерживаемая версия: " SUPPORTED_VERSION ". Файлы не изменены.", game);
+        fail(message);
+        return EXIT_UNKNOWN_VER;
+    }
+    if (strcmp(version, SUPPORTED_VERSION)) {
+        snprintf(message, sizeof message, "Версия игры %s не совместима. Поддерживаемая версия: %s.\n"
+                 "Найдено: %s\nФайлы не изменены.", version, SUPPORTED_VERSION, game);
+        fail(message);
+        return EXIT_BAD_VER;
+    }
+    if (!usable_cfg(game, jar)) {
+        fail("Некорректный CFG: нет classpath или он противоречит найденному JAR. Файлы не изменены.");
+        return EXIT_UNKNOWN_VER;
+    }
+    fprintf(stderr, "Версия игры: %s (поддерживаемая)\n", version);
+    return 0;
 }
 
 static int canonical_path(const char *path, char *out)
@@ -592,9 +860,9 @@ static int choose_game(const char *base, const char *explicit_path, char *out)
     char selected[PATH_CAP];
     int i;
     if (explicit_path) {
-        if (!canonical_path(explicit_path, out) || !valid_game(out)) {
-            fail("В указанной папке нет необходимых файлов SemiSim (JAR и действительный CFG).");
-            return -1;
+        if (!canonical_path(explicit_path, out)) {
+            fail("Игра SemiSim не найдена по указанному пути. Поддерживаемая версия: " SUPPORTED_VERSION);
+            return -EXIT_NO_GAME;
         }
         return 1;
     }
@@ -613,13 +881,13 @@ static int choose_game(const char *base, const char *explicit_path, char *out)
         choice = MessageBoxW(NULL, wide, L"Выбор SemiSim", MB_YESNOCANCEL | MB_ICONQUESTION);
         if (choice == IDYES) {
             if (valid_game(hits.path[i])) { strcpy(out, hits.path[i]); return 1; }
-            fail("Эта папка больше не содержит файлы SemiSim.");
+            fail("Эта папка больше не содержит поддерживаемую версию SemiSim 2.2.1.");
         } else if (choice != IDNO) return 0;
     }
     for (;;) {
         if (!folder_dialog(selected)) return 0;
         if (canonical_path(selected, out) && valid_game(out)) return 1;
-        fail("Выбранная папка не содержит JAR и CFG SemiSim. Выберите другую папку или отмените.");
+        fail("Выбранная папка не содержит JAR и CFG поддерживаемой версии SemiSim 2.2.1. Выберите другую папку или отмените.");
     }
 #else
     for (;;) {
@@ -632,7 +900,7 @@ static int choose_game(const char *base, const char *explicit_path, char *out)
         }
         printf("Номер копии, m — выбрать папку вручную, Enter — отмена: ");
         fflush(stdout);
-        if (!fgets(line, sizeof line, stdin)) return 0;
+        if (!fgets(line, sizeof line, stdin)) return hits.count ? 0 : -EXIT_NO_GAME;
         if (!strchr(line, '\n') && !feof(stdin)) {
             int c; while ((c = getchar()) != '\n' && c != EOF) {}
             fail("Слишком длинный ввод.");
@@ -660,7 +928,7 @@ static int choose_game(const char *base, const char *explicit_path, char *out)
             strcpy(selected, hits.path[choice-1]);
         }
         if (canonical_path(selected, out) && valid_game(out)) return 1;
-        fail("Выбранная папка не содержит JAR и CFG SemiSim.");
+        fail("Выбранная папка не содержит JAR и CFG поддерживаемой версии SemiSim 2.2.1.");
     }
 #endif
 }
@@ -691,86 +959,63 @@ static void cleanup_temp(void)
     }
 }
 
-/* Извлечь встроенные файлы во временную папку игры.
- * Возвращает число извлечённых файлов или -1 при ошибке. */
+/* 0: standalone build without payload, -1: corrupt/unreadable payload.
+ * Files created only after confirmation, exclusively, and only known names. */
 static int extract_payload(const char *base)
 {
-    char self[PATH_CAP], chunk[PATH_CAP + 40];
+    char self[PATH_CAP], path[PATH_CAP], magic[PAYLOAD_MAGIC_LEN];
+    const char *names[] = {PATCH_NAME, "README.html", "examples.html"};
     FILE *in, *entry;
-    char magic[PAYLOAD_MAGIC_LEN];
-    int count = 0, taken = 0, i;
-
-    if (!self_path(self, sizeof self))
-        return -1;
+    int count, i;
+    char tail[PAYLOAD_TAIL_LEN];
+    long long offset;
+    long end;
+    if (!self_path(self, sizeof self)) return -1;
     in = fopen(self, "rb");
-    if (!in)
-        return -1;
-    /* в хвосте файла: завершающий маркер и смещение блока */
-    {
-        char tail[PAYLOAD_TAIL_LEN];
-        long long offset;
-        if (fseek(in, -(long)(PAYLOAD_TAIL_LEN + 8), SEEK_END) != 0 ||
-            fread(tail, 1, PAYLOAD_TAIL_LEN, in) != PAYLOAD_TAIL_LEN ||
-            memcmp(tail, PAYLOAD_TAIL, PAYLOAD_TAIL_LEN) != 0) {
-            fclose(in);
-            return -1;   /* установщик собран без встроенных файлов */
-        }
-        if (fread(&offset, sizeof offset, 1, in) != 1 || offset <= 0) {
-            fclose(in);
-            return -1;
-        }
-        if (fseek(in, (long)offset, SEEK_SET) != 0) {
-            fclose(in);
-            return -1;
-        }
-    }
-    if (fread(magic, 1, PAYLOAD_MAGIC_LEN, in) != PAYLOAD_MAGIC_LEN ||
-        memcmp(magic, PAYLOAD_MAGIC, PAYLOAD_MAGIC_LEN) != 0) {
+    if (!in) return -1;
+    if (fseek(in, 0, SEEK_END) != 0 || (end = ftell(in)) < PAYLOAD_TAIL_LEN + 8 ||
+        fseek(in, -(long)(PAYLOAD_TAIL_LEN + 8), SEEK_END) != 0 ||
+        fread(tail, 1, PAYLOAD_TAIL_LEN, in) != PAYLOAD_TAIL_LEN) goto bad;
+    if (memcmp(tail, PAYLOAD_TAIL, PAYLOAD_TAIL_LEN) != 0) {
         fclose(in);
-        return -1;
+        return 0;
     }
-    if (fread(&count, sizeof count, 1, in) != 1 || count <= 0 || count > 16) {
-        fclose(in);
-        return -1;
-    }
+    if (fread(&offset, sizeof offset, 1, in) != 1 || offset <= 0 ||
+        offset >= end - PAYLOAD_TAIL_LEN - 8 ||
+        fseek(in, (long)offset, SEEK_SET) != 0 ||
+        fread(magic, 1, PAYLOAD_MAGIC_LEN, in) != PAYLOAD_MAGIC_LEN ||
+        memcmp(magic, PAYLOAD_MAGIC, PAYLOAD_MAGIC_LEN) != 0 ||
+        fread(&count, sizeof count, 1, in) != 1 || count <= 0 || count > 3) goto bad;
     for (i = 0; i < count; i++) {
-        char name[ENTRY_NAME_LEN];
-        int size;
-        if (fread(name, 1, ENTRY_NAME_LEN, in) != ENTRY_NAME_LEN) break;
-        name[ENTRY_NAME_LEN - 1] = 0;
-        if (fread(&size, sizeof size, 1, in) != 1 || size <= 0) break;
-        snprintf(chunk, sizeof chunk, "%s.tmp_payload", base);
-        entry = fopen(chunk, "wb");
-        if (!entry) break;
-        {
-            char buf[65536];
-            int left = size;
-            while (left > 0) {
-                size_t want = (size_t)(left < (int)sizeof buf ? left : (int)sizeof buf);
-                size_t got = fread(buf, 1, want, in);
-                if (got == 0) break;
-                fwrite(buf, 1, got, entry);
-                left -= (int)got;
+        char name[ENTRY_NAME_LEN], filename[ENTRY_NAME_LEN + 32], buf[65536];
+        int left, ok = 1;
+        if (fread(name, 1, ENTRY_NAME_LEN, in) != ENTRY_NAME_LEN ||
+            !memchr(name, 0, sizeof name) || strcmp(name, names[i]) != 0 ||
+            fread(&left, sizeof left, 1, in) != 1 || left <= 0 || left > 2 * 1024 * 1024)
+            goto bad;
+        snprintf(filename, sizeof filename, ".semisim_payload_%d_%s", i, names[i]);
+        if (!join(path, sizeof path, base, filename)) goto bad;
+        entry = fopen(path, "wbx");
+        if (!entry) goto bad;
+        strcpy(temp_payload[i], path);
+        while (left > 0) {
+            size_t want = left < (int)sizeof buf ? (size_t)left : sizeof buf;
+            if (fread(buf, 1, want, in) != want || fwrite(buf, 1, want, entry) != want) {
+                ok = 0;
+                break;
             }
+            left -= (int)want;
         }
-        fclose(entry);
-        if (taken < 3) {
-            char filename[ENTRY_NAME_LEN + 32];
-            snprintf(filename, sizeof filename, ".semisim_payload_%d_%s", taken, name);
-            if (strchr(name, '/') || strchr(name, '\\') ||
-                !join(temp_payload[taken], PATH_CAP, base, filename) ||
-                rename(chunk, temp_payload[taken]) != 0) {
-                temp_payload[taken][0] = 0;
-                remove(chunk);
-            } else {
-                taken++;
-            }
-        } else {
-            remove(chunk);
-        }
+        if (fclose(entry) != 0) ok = 0;
+        if (!ok) goto bad;
     }
+    if (ftell(in) != end - PAYLOAD_TAIL_LEN - 8) goto bad;
     fclose(in);
-    return taken;
+    return count;
+bad:
+    fclose(in);
+    cleanup_temp();
+    return -1;
 }
 
 /* Перевод UTF-8 в UTF-16 для WinAPI.
@@ -836,10 +1081,10 @@ int main(int argc, char **argv)
     char base[PATH_CAP], game[PATH_CAP];
     char src[PATH_CAP], probe[PATH_CAP];
     char text[TEXT_CAP];
-    const char *help_names[2] = { HELP_NAMES };
-    const char *embedded_help1 = NULL, *embedded_help2 = NULL;
+    char fallback_help[2][PATH_CAP];
+    const char *help_src[2] = {NULL, NULL};
     const char *explicit_path = argc > 1 ? argv[1] : NULL;
-    int embedded, selected, replaced = 0, i;
+    int embedded, selected;
 #ifdef _WIN32
     char utf8_arg[PATH_CAP];
     int wide_argc;
@@ -865,9 +1110,10 @@ int main(int argc, char **argv)
     selected = choose_game(base, explicit_path, game);
     if (selected <= 0) {
         if (selected == 0) fprintf(stderr, "Отменено — ничего не изменено.\n");
-        return selected < 0 ? 1 : 0;
+        return selected < 0 ? -selected : 0;
     }
     fprintf(stderr, "Папка игры: %s\n", game);
+    { int rc = validate_version(game); if (rc) return rc; }
 
     /* Повторный запуск: бэкап есть — это откат */
     join(probe, sizeof probe, game, "lib/app/" PATCH_NAME);
@@ -876,14 +1122,12 @@ int main(int argc, char **argv)
                  "Русский перевод уже установлен в эту копию игры.\n"
                  "Вернуть английский оригинал?\n\n%s", game);
         if (confirm(text)) {
-            char patch[PATH_CAP];
-            if (!valid_game(game)) { fail("Папка игры больше недействительна."); return 1; }
-            remove_classpath(game);
-            snprintf(patch, sizeof patch, "%s/lib/app/" PATCH_NAME, game);
-            if (file_exists(patch))
-                remove(patch);
-            notify("Русский перевод отключён. Игра снова на английском.\n"
-                   "Файлы игры не изменялись.");
+            { int rc = validate_version(game); if (rc) return rc; }
+            if (!rollback_translation(game)) {
+                fail("Не удалось полностью отменить перевод. Резервные копии сохранены, если восстановление не удалось.");
+                return 1;
+            }
+            notify("Русский перевод отключён. Конфигурация и сохранённая справка восстановлены.");
             return 0;
         }
         fprintf(stderr, "Отменено — ничего не изменено.\n");
@@ -891,8 +1135,8 @@ int main(int argc, char **argv)
     }
 
     snprintf(text, sizeof text,
-             "Установить русский перевод в:\n%s\n\n"
-             "Файлы игры не изменяются: рядом появится файл " PATCH_NAME "\n"
+             "Установить русский перевод для SemiSim " SUPPORTED_VERSION " в:\n%s\n\n"
+             "Оригинальный JAR не изменяется: рядом появится файл " PATCH_NAME "\n"
              "и он будет прописан первым в classpath.\n"
              "Исходная справка сохранится с расширением .orig", game);
     if (!confirm(text)) {
@@ -901,16 +1145,17 @@ int main(int argc, char **argv)
     }
 
     /* Подтверждение уже получено. До него не создаём даже временные файлы. */
-    if (!valid_game(game)) {
-        fail("Папка игры больше не содержит необходимых файлов.");
-        return 1;
-    }
+    { int rc = validate_version(game); if (rc) return rc; }
     atexit(cleanup_temp);
     embedded = extract_payload(base);
+    if (embedded < 0) {
+        fail("Встроенный пакет повреждён или недоступны временные файлы.");
+        return 1;
+    }
     if (embedded > 0) {
         snprintf(src, sizeof src, "%s", temp_payload[0]);
-        embedded_help1 = embedded > 1 ? temp_payload[1] : NULL;
-        embedded_help2 = embedded > 2 ? temp_payload[2] : NULL;
+        help_src[0] = embedded > 1 ? temp_payload[1] : NULL;
+        help_src[1] = embedded > 2 ? temp_payload[2] : NULL;
     } else {
         if (!join(src, sizeof src, base, PAYLOAD_JAR)) return 1;
     }
@@ -919,53 +1164,20 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Кладём рядом с игрой наш пакет с переводом и прописываем его в classpath.
-     * Файлы игры при этом не трогаем вообще. */
-    {
-        char patch[PATH_CAP];
-        snprintf(patch, sizeof patch, "%s/lib/app/" PATCH_NAME, game);
-        if (!copy_file(src, patch)) {
-            notify("Не удалось записать файл перевода.");
-            return 1;
-        }
-        replaced++;
-        if (!add_classpath(game)) {
-            notify("Не удалось прописать перевод в " CFG_NAME "\n"
-                   "Скопируйте вручную: lib\\" PATCH_NAME "\n"
-                   "в начало строк app.classpath= в файле " CFG_NAME);
-            return 1;
-        }
-    }
-
-    /* Русская справка кладётся рядом с игрой */
-    for (i = 0; i < 2; i++) {
-        char payload[PATH_CAP], target[PATH_CAP], backup[PATH_CAP];
-        if (embedded_help1 && embedded_help2) {
-            snprintf(payload, sizeof payload, "%s", i == 0 ? embedded_help1 : embedded_help2);
-        } else {
-            join(payload, sizeof payload, base, i == 0 ? PAYLOAD_H1 : PAYLOAD_H2);
-        }
-        if (!file_exists(payload))
-            continue;
-        snprintf(target, sizeof target, "%s/lib/app/%s", game, help_names[i]);
-        if (!append_suffix(backup, sizeof backup, target, BACKUP_EXT)) continue;
-        if (file_exists(target) && !file_exists(backup))
-            copy_file(target, backup);
-        copy_file(payload, target);
-    }
-    cleanup_temp();
-
-    if (replaced == 0) {
-        fprintf(stderr, "Ни один файл игры не заменён.\n");
+    if (!help_src[0] && join(fallback_help[0], PATH_CAP, base, PAYLOAD_H1))
+        help_src[0] = fallback_help[0];
+    if (!help_src[1] && join(fallback_help[1], PATH_CAP, base, PAYLOAD_H2))
+        help_src[1] = fallback_help[1];
+    if (!install_translation(game, src, help_src)) {
+        fail("Не удалось установить перевод. Проверьте права записи и резервные копии.");
         return 1;
     }
-
     cleanup_temp();
 
     snprintf(text, sizeof text,
              "Готово.\n\n"
              "Теперь запускайте SemiSim из Steam — интерфейс будет на русском.\n\n"
-             "Файлы игры не изменялись.\n\n"
+             "Оригинальный JAR не изменялся.\n\n"
              "Вернуть английский: запустите установщик ещё раз.");
     notify(text);
     return 0;

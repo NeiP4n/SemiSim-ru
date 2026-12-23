@@ -108,14 +108,40 @@ class FolderPickerTests(unittest.TestCase):
         invalid = self.root / "wrong"
         invalid.mkdir()
         before = snapshot(self.root)
-        self.run_installer("y\n", invalid, expected=1)
+        self.run_installer("y\n", invalid, expected=2)
         self.assertEqual(snapshot(self.root), before)
 
     def test_invalid_config_no_writes(self):
         game = self.game(self.root / "wrong config")
         (game / "lib/app/SemiSim.cfg").write_bytes(b"not an application config")
         before = snapshot(self.root)
-        self.run_installer("y\n", game, expected=1)
+        self.run_installer("y\n", game, expected=3)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_unsupported_version_no_writes(self):
+        game = self.game(self.root / "other version")
+        app = game / "lib/app"
+        (app / JAR).rename(app / "SemiSim-2.3.0.jar")
+        (app / "SemiSim.cfg").write_bytes(b"app.classpath=$APPDIR/SemiSim-2.3.0.jar\n")
+        before = snapshot(self.root)
+        output = self.run_installer("y\n", game, expected=4)
+        self.assertIn("2.2.1", output)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_stale_supported_jar_but_active_wrong_version_no_writes(self):
+        game = self.game(self.root / "stale jars")
+        app = game / "lib/app"
+        (app / "SemiSim-2.3.0.jar").write_bytes(b"other synthetic version")
+        (app / "SemiSim.cfg").write_bytes(b"app.classpath=$APPDIR/SemiSim-2.3.0.jar\n")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=3)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_manifest_conflicts_with_jar_version(self):
+        game = self.game(self.root / "conflicting metadata")
+        (game / "lib/app/.jpackage.xml").write_text('<app-version>2.3.0</app-version>')
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=3)
         self.assertEqual(snapshot(self.root), before)
 
     def test_manual_picker_cancel_no_writes(self):
@@ -132,6 +158,46 @@ class FolderPickerTests(unittest.TestCase):
         self.assert_installed(game)
         before = snapshot(self.root)
         self.run_installer("1\nn\n")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_install_then_rollback_restores_help_and_cfg_bytes(self):
+        game = self.game(self.root / "Последняя проверка")
+        app = game / "lib/app"
+        cfg = (b"# comment ru-patch.jar stays intact\r\n" +
+               CFG.replace(b"\n", b"\r\n") + b"app.mainclass=Main\r\n")
+        (app / "SemiSim.cfg").write_bytes(cfg)
+        (app / "README.html").write_bytes(b"old guide")
+        (app / "examples.html").write_bytes(b"old examples")
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"new guide")
+        (payload / "examples.html").write_bytes(b"new examples")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game)
+        self.assertEqual((app / "README.html").read_bytes(), b"new guide")
+        self.assertEqual((app / "README.html.orig").read_bytes(), b"old guide")
+        self.assertIn(b"app.classpath=$APPDIR/ru-patch.jar\r\n", (app / "SemiSim.cfg").read_bytes())
+        self.run_installer("y\n", game)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_existing_cfg_temp_does_not_destroy_original_or_patch(self):
+        game = self.game(self.root / "test conflict")
+        app = game / "lib/app"
+        (app / "SemiSim.cfg.tmp").write_bytes(b"unrelated user file")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=1)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_existing_help_backup_keeps_original(self):
+        game = self.game(self.root / "test backup conflict")
+        app = game / "lib/app"
+        (app / "README.html").write_bytes(b"original")
+        (app / "README.html.orig").write_bytes(b"pre-existing backup")
+        payload = self.install / "payload"
+        payload.mkdir()
+        (payload / "README.html").write_bytes(b"translation")
+        before = snapshot(self.root)
+        self.run_installer("y\n", game, expected=1)
         self.assertEqual(snapshot(self.root), before)
 
     def test_multiple_candidates_choose_second(self):
